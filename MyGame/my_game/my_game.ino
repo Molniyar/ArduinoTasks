@@ -4,6 +4,8 @@
 #include <SPI.h>
 #include <Adafruit_ST7735.h>
 #include "LittleFS_ImageReader.h" 
+#include <stack>
+#include <string>
  
 #define PIN_CS  2
 #define PIN_DC  4
@@ -14,13 +16,19 @@
 
 #define SPEAKER_PIN 15
 
+int gamemode = 0;
+
 bool enter_ = LOW;
 bool select_ = LOW;
 
 int shoot_time = 0;
 
+int updated_coords[] = {-1,-1};
+
 Adafruit_ST7735 tft = Adafruit_ST7735(PIN_CS,  PIN_DC, PIN_RST);
 LittleFS_ImageReader reader;
+
+int shooting = 0;//game sound
 
 //music
 class Sound {
@@ -31,8 +39,8 @@ public:
   virtual ~Sound() {}
 };
 
-int tones[8] = {262, 294, 330, 349, 392, 440, 494, 523};
-enum Note {c, d, e, f, g, a, b, C};
+int tones[14] = {262, 294, 330, 349, 392, 440, 494, 523, 587, 659, 698, 784, 880, 987};
+enum Note {c, d, e, f, g, a, b, C, D, E, F, G, A, B};
 struct NoteItem {
   int note;
   int length;
@@ -75,8 +83,8 @@ public:
   }
 };
 
-NoteItem melody[8] = {{a, 8}, {b, 2}, {c, 1}, {d, 8}, {e, 3}, {f, 4}, {g, 6}, {C, 8}};
-Music music = Music(melody, 8);
+NoteItem melody[36] = {{E, 4}, {b, 8}, {C, 8}, {D, 4}, {C, 8}, {b, 8}, {a, 4}, {a, 8}, {C, 8}, {E, 4}, {D, 8}, {C, 8}, {b, 2}, {C, 4}, {D, 4}, {E, 4}, {C, 4}, {a, 4}, {a, 2}, {D, 2}, {F, 8}, {A, 4}, {G, 8}, {F, 8}, {E, 2}, {C, 8}, {E, 4}, {D, 8}, {C, 8}, {b, 4}, {C, 8}, {D, 4}, {E, 8}, {C, 4}, {a, 8}, {a, 4}};
+Music music = Music(melody, 36);
 
 class WhiteNoise: public Sound {
   int min_freq;
@@ -139,22 +147,348 @@ int colors[5] = {
   0xF81F
 };
 //game map
-int Map[10][8] = {// here 0 is void
-  {1,3,2,2,1,1,2,3},
-  {1,2,2,1,3,2,2,1},
-  {1,2,2,1,3,2,1,3},
-  {3,3,2,1,2,3,2,1},
-  {3,2,1,3,1,2,1,2},
-  {1,3,2,3,1,2,1,2},
-  {0,0,0,0,0,0,0,0},
-  {0,0,0,0,0,0,0,0},
-  {0,0,0,0,0,0,0,0},
-  {0,0,0,0,0,0,0,0}
+class Map {
+  int** array;
+  int xSize;
+  int ySize;
+public:
+  Map() {
+    xSize = 0;
+    ySize = 0;
+  }
+  Map(int** map, int x_size, int y_size) {
+    array = map;
+    xSize = x_size;
+    ySize = y_size;
+  }
+  int get(int x, int y){
+    return array[y][x];
+  }
+  void set(int x, int y, int value){
+    array[y][x] = value;
+  }
+  int getRows() {
+    return ySize;
+  }
+  int getCols() {
+    return xSize;
+  }
 };
 
+void draw_map(Map map) {
+  int scale = 16;
+  int rows = map.getRows();
+  int cols = map.getCols();
+  for (int y = 0; y < rows; y++) {
+    for (int x = 0; x < cols; x++) {
+      tft.fillRect(x*scale, y*scale, scale, scale, colors[map.get(x,y)]);//WTF is going on here 
+    }
+  }
+}
+
+Map MAP;
+
+//setup
 int current = (rand()&3);//here 0 is a bomb
 int cy = 0;//always 0
 int cx = 0;//player choise
+
+//function that checks if the cell in given coords is in bounds of the map
+bool isInBounds(int x, int y){
+  return x>=0 && x<8 && y>=0 && y<10;
+}
+//class
+class Screen {
+public:
+  virtual void draw() {}
+  virtual void tick(int delta_time) {}
+  //virtual ~Screen {}
+};
+
+class Blocks: public Screen {
+  Map map;
+
+  //int to_draw_index = -1;
+  //int to_draw[16][2] = {{-1,-1},{-1,-1},{-1,-1},{-1,-1},{-1,-1},{-1,-1},{-1,-1},{-1,-1},{-1,-1},{-1,-1},{-1,-1},{-1,-1},{-1,-1},{-1,-1},{-1,-1},{-1,-1}};
+public:
+  Blocks() {
+    int rows = 10;
+    int cols = 8;
+    int** matrix = new int*[rows];
+
+    for (int i = 0; i < rows; i++) {
+      matrix[i] = new int[cols];
+      for (int j = 0; j < cols; j++) {
+        matrix[i][j] = 0;
+      }
+    }
+    
+    map = Map(matrix,rows,cols);
+    //*
+    for (int i = 0; i < 6; i++) {
+      for (int j = 0; j < cols; j++) {
+        map.set(j,i,rand()&3);
+      }
+    }
+    //*/
+  }
+  void redraw() {
+    draw_map(map);
+  }
+  void draw(int X, int Y, bool draw_curr) {
+    if(Y==-1)Y=9;
+
+    int i = Y-1; if (i==-1) i=0;
+    int I = Y+1; if (I>=10) I=9;
+    int j = X-1; if (j==-1) j=0;
+    int J = X+1; if (J>=8)  J=7;
+    for (; i <= I; i++) {
+      for (int j_ = j; j_ <= J; j_++) {tft.fillRect(j_*16, i*16, 16, 16, colors[map.get(j_,i)]);}
+    }
+    if (draw_curr){
+      tft.fillRect(7*16, 9*16, 16, 16, colors[map.get(7,9)]);
+
+      if (current == 0) {//special for bomb
+        tft.fillRect(X*16, Y*16, 16, 16, colors[4]);
+        tft.fillRect(X*16+4, Y*16+4, 8, 8, 0xFFFF);
+      }
+      else tft.fillRect(X*16, Y*16, 16, 16, colors[current]);
+    }
+  }
+  void use_c() {
+    if (current == 0){
+      if (isInBounds(cx-1,cy-1))map.set(cx-1,cy-1,0);
+      if (isInBounds(cx  ,cy-1))map.set(cx,cy-1,0);
+      if (isInBounds(cx+1,cy-1))map.set(cx+1,cy-1,0);
+      if (isInBounds(cx-1,cy))map.set(cx-1,cy,0);
+      if (isInBounds(cx+1,cy))map.set(cx+1,cy,0);
+      if (isInBounds(cx-1,cy+1))map.set(cx-1,cy+1,0);
+      if (isInBounds(cx  ,cy+1))map.set(cx,cy+1,0);
+      if (isInBounds(cx+1,cy+1))map.set(cx+1,cy+1,0);
+      bomb.start();
+    }
+    else {
+      bool stay = true;//if no cell is deleted the current cell doesnt disappear
+      if (isInBounds(cx-1,cy-1) && map.get(cx-1,cy-1) == current) {map.set(cx-1,cy-1,0); stay = false;}
+      if (isInBounds(cx  ,cy-1) && map.get(cx,cy-1)   == current) {map.set(cx,cy-1,0);   stay = false;}
+      if (isInBounds(cx+1,cy-1) && map.get(cx+1,cy-1) == current) {map.set(cx+1,cy-1,0); stay = false;}
+      if (isInBounds(cx-1,cy)   && map.get(cx-1,cy) == current)   {map.set(cx-1,cy,0); stay = false;}
+      if (isInBounds(cx+1,cy)   && map.get(cx+1,cy) == current)   {map.set(cx+1,cy,0); stay = false;}
+      if (isInBounds(cx-1,cy+1) && map.get(cx-1,cy+1) == current) {map.set(cx-1,cy+1,0); stay = false;}
+      if (isInBounds(cx  ,cy+1) && map.get(cx,cy+1)   == current) {map.set(cx,cy+1,0);   stay = false;}
+      if (isInBounds(cx+1,cy+1) && map.get(cx+1,cy+1) == current) {map.set(cx+1,cy+1,0); stay = false;}
+      if (stay){
+        map.set(cx,cy,current);
+      } else ball.start();
+    }
+    shoot.start();
+    draw(cx,cy,false);
+    current = (rand()&3);//randomising
+    cy = -1;
+  }
+  void update_c() {
+    shooting = 0;
+
+    if (cy>=0 && cx!=-1){
+      if (cy-1<0 || map.get(cx,cy-1)!=0){
+        use_c();
+      }
+      else {cy--;shooting = 1;}
+    }
+    draw(cx,cy,true);
+  }
+  void update() {
+    if (select_ == HIGH && cy == -1) {cx = (cx+1)&7;}
+    if (enter_ == HIGH && cy == -1) {
+      cy = 9;
+    }
+    update_c();
+    select_ = LOW;
+    enter_ = LOW;
+  }
+  int time_ = 0;
+  void tick(int delta_time) override {
+    time_+=delta_time;
+    if (time_ >= 500){
+      update();
+      time_ = 0;
+    }
+  }
+};
+
+struct Coord {
+  int x;
+  int y;
+};
+
+class Chain: public Screen {
+  bool deleted = false;
+  Map map;
+  std::stack<Coord> draw_stack;
+public:
+  Chain() {
+    int rows = 10;
+    int cols = 8;
+    int** matrix = new int*[rows];
+    for (int i = 0; i < rows; i++) {
+      matrix[i] = new int[cols];
+      for (int j = 0; j < cols; j++) {
+        matrix[i][j] = 0;
+      }
+    }
+    map = Map(matrix,cols,rows);
+    for (int i = 0; i < 6; i++) {
+      for (int j = 0; j < cols; j++) {
+        //map.set(j,i,rand()&3);
+        map.set(j,i,rand()&3);
+      }
+    }
+  }
+  void delete_(int x, int y, int type, int to_type) {
+    std::stack<Coord> fill_stack;
+    for (;;) {
+      draw_stack.push({x,y});
+      if (map.get(x,y)==type)map.set(x,y,to_type);
+      if      (isInBounds(x+1,y) && map.get(x+1,y)==type) {fill_stack.push({x,y}); x++; deleted = true;}
+      else if (isInBounds(x-1,y) && map.get(x-1,y)==type) {fill_stack.push({x,y}); x--; deleted = true;}
+      else if (isInBounds(x,y+1) && map.get(x,y+1)==type) {fill_stack.push({x,y}); y++; deleted = true;}
+      else if (isInBounds(x,y-1) && map.get(x,y-1)==type) {fill_stack.push({x,y}); y--; deleted = true;}
+      else if (fill_stack.size() == 0) {break;}
+      else {
+        x = fill_stack.top().x;
+        y = fill_stack.top().y;
+        fill_stack.pop();
+      }
+    }
+  }
+  void redraw() {
+    draw_map(map);
+  }
+  void draw(bool draw_curr) {
+    //redraw();
+    int X = cx;
+    int Y = cy;
+    if(Y==-1)Y=9;
+    while (!draw_stack.empty()) {
+      int x = draw_stack.top().x;
+      int y = draw_stack.top().y;
+      tft.fillRect(x*16, y*16, 16, 16, colors[map.get(x,y)]);
+      draw_stack.pop();
+    }
+    if (draw_curr){
+      tft.fillRect(7*16, 9*16, 16, 16, colors[map.get(7,9)]);
+
+      if (current == 0) {//special for bomb
+        tft.fillRect(X*16, Y*16, 16, 16, colors[4]);
+        tft.fillRect(X*16+4, Y*16+4, 8, 8, 0xFFFF);
+      }
+      else tft.fillRect(X*16, Y*16, 16, 16, colors[current]);
+      if (Y<9){
+        tft.fillRect(X*16, (Y+1)*16, 16, 16, colors[map.get(X,Y+1)]);
+      }
+      if (X>0){
+        tft.fillRect((X-1)*16, Y*16, 16, 16, colors[map.get(X-1,Y)]);
+      }
+      if (X<7){
+        tft.fillRect((X+1)*16, Y*16, 16, 16, colors[map.get(X+1,Y)]);
+      }
+    }
+  }
+  void use() {
+    if (current == 0){
+      delete_(cx,cy,1,0);
+      delete_(cx,cy,2,0);
+      delete_(cx,cy,3,0);
+      bomb.start();
+    }
+    else {
+      deleted = false;
+      delete_(cx,cy,current,0);
+      if (!deleted){
+        map.set(cx,cy,current);
+      } else ball.start();
+    }
+    shoot.start();
+    draw(false);
+    current = (rand()&3);//randomising
+    cy = -1;
+  }
+  void update_c() {
+    shooting = 0;
+
+    if (cy>=0 && cx!=-1){
+      if (cy-1<0 || map.get(cx,cy-1)!=0){
+        use();
+      }
+      else {cy--;shooting = 1;}
+    }
+    draw(true);
+  }
+  void update() {
+    if (select_ == HIGH && cy == -1) {cx = (cx+1)&7;}
+    if (enter_ == HIGH && cy == -1) {
+      cy = 9;
+    }
+    update_c();
+    select_ = LOW;
+    enter_ = LOW;
+  }
+
+  int time_ = 0;
+  void tick(int delta_time) override {
+    time_+=delta_time;
+    if (time_ >= 500){
+      update();
+      time_ = 0;
+    }
+  }
+};
+
+Blocks gamemode1;
+Chain gamemode2;
+
+class Choose: public Screen {
+  int chosen = 1;
+public:
+  Choose() {}
+  void draw() {
+    String game_names[4] = {"Game 1", "Game 2", "<no_game>", "<no_game>"};
+    tft.setTextSize(2);
+    for (int i = 0; i < 4; i++){
+      if (i == chosen-1) {tft.setTextColor(0xFC3F);}
+      else tft.setTextColor(0x003F);
+      tft.setCursor(8, (i+1)*32+8);
+      tft.print(game_names[i]);
+    }
+  }
+  void redraw() {
+    tft.fillScreen(ST77XX_BLACK);
+    draw();
+  }
+  void update() {
+    draw();
+    if (select_ == HIGH) {
+      chosen++;
+      if (chosen > 4) chosen = 1;
+    }
+    if (enter_ == HIGH) {
+      if (chosen == 1){gamemode = 1;gamemode1.redraw();}
+      else if (chosen == 2){gamemode = 2;gamemode2.redraw();}
+    }
+    select_ = LOW;
+    enter_ = LOW;
+  }
+  int time_ = 0;
+  void tick(int delta_time) override {
+    time_+=delta_time;
+    if (time_ >= 500){
+      update();
+      time_ = 0;
+    }
+  }
+};
+Choose gamemode0;
+
 
 void setup() {
   tft.initR(INITR_GREENTAB);
@@ -166,81 +500,48 @@ void setup() {
   pinMode(BUTTON_ENTER, INPUT);
   pinMode(BUTTON_SELECT, INPUT);
 
+  int rows = 10;
+  int cols = 8;
+  int** matrix = new int*[rows];
+  for (int i = 0; i < rows; i++) {matrix[i] = new int[cols];}
+  MAP = Map(matrix,rows,cols);
+
   //map generation
   for (int i = 0; i < 6; i++) {
     for (int j = 0; j < 8; j++) {
-      Map[i][j] = (rand()&3);
+      MAP.set(j,i,rand()&3);
+      //MAP_[i][j] = (rand()&3);
     }
   }
+  gamemode0.redraw();
+  //gamemode2.redraw();
 }
-//function that checks if the cell in goven coords is in bounds of the map
-bool isInBounds(int x, int y){
-  return x>=0 && x<12 && y>=0 && y<12;
-}
+void draw(int X, int Y, bool draw_curr, Map map) {
+  if(Y==-1)Y=9;
 
-int shooting = 0;//game sound
-void use_curr() {
-  if (current == 0){
-    if (isInBounds(cx-1,cy-1))Map[cy-1][cx-1] = 0;
-    if (isInBounds(cx  ,cy-1))Map[cy-1][cx] = 0;
-    if (isInBounds(cx+1,cy-1))Map[cy-1][cx+1] = 0;
-    if (isInBounds(cx-1,cy))Map[cy][cx-1] = 0;
-    if (isInBounds(cx+1,cy))Map[cy][cx+1] = 0;
-    if (isInBounds(cx-1,cy+1))Map[cy+1][cx-1] = 0;
-    if (isInBounds(cx  ,cy+1))Map[cy+1][cx] = 0;
-    if (isInBounds(cx+1,cy+1))Map[cy+1][cx+1] = 0;
-    bomb.start();
-  }
-  else {
-    bool stay = true;//if no cell is deleted the current cell doesnt disappear
-    if (isInBounds(cx-1,cy-1) && Map[cy-1][cx-1] == current) {Map[cy-1][cx-1] = 0; stay = false;}
-    if (isInBounds(cx  ,cy-1) && Map[cy-1][cx]   == current) {Map[cy-1][cx] = 0;   stay = false;}
-    if (isInBounds(cx+1,cy-1) && Map[cy-1][cx+1] == current) {Map[cy-1][cx+1] = 0; stay = false;}
-    if (isInBounds(cx-1,cy) && Map[cy][cx-1] == current) {Map[cy][cx-1] = 0; stay = false;}
-    if (isInBounds(cx+1,cy) && Map[cy][cx+1] == current) {Map[cy][cx+1] = 0; stay = false;}
-    if (isInBounds(cx-1,cy+1) && Map[cy+1][cx-1] == current) {Map[cy+1][cx-1] = 0; stay = false;}
-    if (isInBounds(cx  ,cy+1) && Map[cy+1][cx]   == current) {Map[cy+1][cx] = 0;   stay = false;}
-    if (isInBounds(cx+1,cy+1) && Map[cy+1][cx+1] == current) {Map[cy+1][cx+1] = 0; stay = false;}
-    if (stay){
-      Map[cy][cx] = current;
-    } else ball.start();
-  }
-  current = (rand()&3);//randomising
-  cy = -1;
-  shoot.start();
-}
-void update_curr() {
-  shooting = 0;
-  int X = cx;
-  int Y = cy;if(Y==-1)Y=9;
-  if (current == 0) {//special for bomb
-    tft.fillRect(X*16, Y*16, 16, 16, colors[4]);
-    tft.fillRect(X*16+4, Y*16+4, 8, 8, 0xFFFF);
-  }
-  else tft.fillRect(X*16, Y*16, 16, 16, colors[current]);
-
-  if (cy>=0 && cx!=-1){
-    if (cy-1<0 || Map[cy-1][cx]!=0){
-      use_curr();
-    }
-    else {cy--;shooting = 1;}
-  }
-}
-
-void main_loop() {
-  for (int i = 0; i < 10; i++) {
-    for (int j = 0; j < 8; j++) {
-      tft.fillRect(j*16, i*16, 16, 16, colors[Map[i][j]]);
+  int i = Y-1; if (i==-1) i=0;
+  int I = Y+1; if (I>=10) I=9;
+  int j = X-1; if (j==-1) j=0;
+  int J = X+1; if (J>=8)  J=7;
+  for (; i <= I; i++) {
+    for (int j_ = j; j_ <= J; j_++) {
+      tft.fillRect(j_*16, i*16, 16, 16, colors[MAP.get(j_,i)]);
     }
   }
 
-  if (select_ == HIGH && cy == -1) {// select is supposed to be pressed for some time
-    cx = (cx+1)&7;
-  }
-  update_curr();
+  if (draw_curr){
+    tft.fillRect(7*16, 9*16, 16, 16, colors[MAP.get(7,9)]);
 
-  select_ = LOW;
+    if (current == 0) {//special for bomb
+      tft.fillRect(X*16, Y*16, 16, 16, colors[4]);
+      tft.fillRect(X*16+4, Y*16+4, 8, 8, 0xFFFF);
+    }
+    else tft.fillRect(X*16, Y*16, 16, 16, colors[current]);
+  }
+  //if ()
 }
+
+
 
 uint32_t loop_time_old = millis();
 uint32_t ms_main, prev_ms_main = 0;
@@ -258,13 +559,10 @@ void loop() {
 // Событие срабатывающее каждые 500 мс
   if( ( ms_main - prev_ms_main ) > 500 || ms_main < prev_ms_main ){
     prev_ms_main = ms_main;    
-    main_loop();
+    //main_loop();
   }
-  enter_ = digitalRead(BUTTON_ENTER);//enter is pressed for a short time
-  if (enter_ == HIGH && cy == -1) {
-    cy = 9;
-  }
-  select_ |= digitalRead(BUTTON_SELECT);
+  enter_ |= digitalRead(BUTTON_ENTER);//enter is pressed for a short time
+  select_ = digitalRead(BUTTON_SELECT);
 
   if(delta_time/* ( ms_sound - prev_ms_sound ) > 4 || ms_sound < prev_ms_sound*/ ){
     prev_ms_sound = ms_sound; 
@@ -276,5 +574,10 @@ void loop() {
       if (music.isEnded())music.start();
     }
   }
+
+  if (gamemode == 0) {gamemode0.tick(delta_time);}
+  else if (gamemode == 1) {gamemode1.tick(delta_time);}
+  else if (gamemode == 2) {gamemode2.tick(delta_time);}
+  else gamemode = 0;
   
 }//*/
